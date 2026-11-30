@@ -32,6 +32,7 @@ type Tool struct {
 	Pct     float64 `json:"pct"`
 	Text    string  `json:"text"`
 	Err     string  `json:"err"`
+	Notes   []RelNote `json:"notes,omitempty"`
 }
 
 var (
@@ -225,7 +226,10 @@ func mb(b int64) string { return fmt.Sprintf("%d MB", (b+(1<<20)/2)>>20) }
 // Monta o estado das ferramentas. remote=true consulta o GitHub.
 func checkTools(remote bool) []Tool {
 	if remote {
+		done := make(chan struct{})
+		go func() { fetchAppReleases(); close(done) }()
 		fetchLatest()
+		<-done
 	}
 	toolsMu.Lock()
 	ytRel, denoRel, ffRel := latestRels["yt"], latestRels["deno"], latestRels["ff"]
@@ -238,6 +242,13 @@ func checkTools(remote bool) []Tool {
 	toolsMu.Unlock()
 
 	var out []Tool
+
+	// o próprio ZTube
+	if b, ok := busy["app"]; ok {
+		out = append(out, *b)
+	} else {
+		out = append(out, appTool())
+	}
 
 	// yt-dlp (+ Deno, instalado junto)
 	if b, ok := busy["yt"]; ok {
@@ -356,6 +367,11 @@ func installTool(id string) {
 		err = installYtdlp()
 	case "ff":
 		err = installFFmpeg()
+	case "app":
+		err = installApp()
+		if err == nil {
+			return // o app vai reabrir sozinho
+		}
 	}
 	clearBusy(id)
 	if err != nil {

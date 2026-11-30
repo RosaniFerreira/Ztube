@@ -24,16 +24,22 @@ type Info struct {
 	Token     int     `json:"token"`
 	URL       string  `json:"url"`
 	Kind      string  `json:"kind"` // video, live, canal, playlist, mix
+	Plat      string  `json:"plat"` // youtube, twitch, kick
+	Sub       string  `json:"sub"`  // vod, clip (Twitch e Kick)
 	Title     string  `json:"title"`
 	Uploader  string  `json:"uploader"`
+	ChannelURL string `json:"channelUrl"`
 	Thumb     string  `json:"thumb"`
 	Duration  float64 `json:"duration"`
 	Count     int     `json:"count"`
 	IsLive    bool    `json:"isLive"`
+	WasLive   bool    `json:"wasLive"`  // live que já terminou (baixa como vídeo)
+	PostLive  bool    `json:"postLive"` // terminou agora e o YouTube ainda está processando
 	LiveSince int64   `json:"liveSince"`
 	Chapters  []Seg   `json:"chapters"`
 	DescSegs  []Seg   `json:"descSegs"`
 	Err       string  `json:"err"`
+	ErrKind   string  `json:"errKind"` // bot, idade, restrito
 }
 
 var (
@@ -43,25 +49,53 @@ var (
 	reLive     = regexp.MustCompile(`(?i)youtube\.com/live/`)
 )
 
-// Classifica o link na hora, antes mesmo de consultar o YouTube.
-func classify(url string) (kind, norm string) {
+var (
+	reTwitch      = regexp.MustCompile(`(?i)^https?://(?:www\.|m\.)?twitch\.tv/`)
+	reTwitchClip  = regexp.MustCompile(`(?i)(clips\.twitch\.tv/|twitch\.tv/[^/]+/clip/)`)
+	reTwitchVOD   = regexp.MustCompile(`(?i)twitch\.tv/(?:[^/]+/)?videos?/\d+`)
+	reTwitchVideos = regexp.MustCompile(`(?i)twitch\.tv/[^/?#]+/videos/?(\?.*)?$`)
+	reKick        = regexp.MustCompile(`(?i)^https?://(?:www\.)?kick\.com/`)
+	reKickClip    = regexp.MustCompile(`(?i)kick\.com/[^/]+/clips/|[?&]clip=`)
+	reKickVOD     = regexp.MustCompile(`(?i)kick\.com/(?:video/|[^/]+/videos/)`)
+)
+
+// Classifica o link na hora, antes mesmo de consultar o site.
+func classify(url string) (kind, norm, plat, sub string) {
 	u := strings.TrimSpace(url)
 	switch {
+	case reTwitch.MatchString(u) || strings.Contains(strings.ToLower(u), "clips.twitch.tv/"):
+		switch {
+		case reTwitchClip.MatchString(u):
+			return "video", u, "twitch", "clip"
+		case reTwitchVOD.MatchString(u):
+			return "video", u, "twitch", "vod"
+		case reTwitchVideos.MatchString(u):
+			return "canal", u, "twitch", ""
+		}
+		return "live", u, "twitch", ""
+	case reKick.MatchString(u):
+		switch {
+		case reKickClip.MatchString(u):
+			return "video", u, "kick", "clip"
+		case reKickVOD.MatchString(u):
+			return "video", u, "kick", "vod"
+		}
+		return "live", u, "kick", ""
 	case reChannel.MatchString(u) && !strings.Contains(u, "/watch"):
 		m := reChannel.FindStringSubmatch(u)
 		if m[2] == "" { // sem aba: usa a de vídeos
 			base := strings.TrimRight(strings.SplitN(u, "?", 2)[0], "/")
-			return "canal", base + "/videos"
+			return "canal", base + "/videos", "youtube", ""
 		}
-		return "canal", u
+		return "canal", u, "youtube", ""
 	case rePlaylist.MatchString(u):
-		return "playlist", u
+		return "playlist", u, "youtube", ""
 	case reLive.MatchString(u):
-		return "live", u
+		return "live", u, "youtube", ""
 	case reHasList.MatchString(u):
-		return "mix", u
+		return "mix", u, "youtube", ""
 	}
-	return "video", u
+	return "video", u, "youtube", ""
 }
 
 func ytdlpEnv() []string {
@@ -156,29 +190,63 @@ func bestThumb(m map[string]any, preferAvatar bool) string {
 	return best
 }
 
+const (
+	msgBot      = "O YouTube pediu para confirmar que você não é um robô. Espere alguns minutos e tente de novo; se continuar, desligue a VPN ou troque de rede."
+	msgIdade    = "Esse vídeo tem restrição de idade e o YouTube exige login. O ZTube não entra em contas, então não consegue baixar."
+	msgMembros  = "Esse vídeo é só para membros ou inscritos. O ZTube não entra em contas, então não consegue baixar."
+	msgPrivado  = "Esse vídeo é privado. O ZTube não entra em contas, então não consegue baixar."
+)
+
+const msgUpdate = "O site mudou alguma coisa e o yt-dlp ainda não acompanhou. Atualize o yt-dlp em Requisitos e tente de novo."
+
+// Classifica os erros para mostrar o aviso certo:
+// bot, idade e restrito pedem login (o ZTube não entra em contas);
+// update é quando o site mudou e atualizar o yt-dlp costuma resolver.
+func loginKind(e string) (kind, msg string) {
+	l := strings.ToLower(e)
+	switch {
+	case strings.Contains(l, "not a bot"):
+		return "bot", msgBot
+	case strings.Contains(l, "confirm your age") || strings.Contains(l, "age-restricted") || strings.Contains(l, "inappropriate for some users") || strings.Contains(l, "age restricted"):
+		return "idade", msgIdade
+	case strings.Contains(l, "members") || strings.Contains(l, "join this channel") || strings.Contains(l, "subscriber") || strings.Contains(l, "sub-only") || strings.Contains(l, "subscribers-only") || strings.Contains(l, "subscription"):
+		return "restrito", msgMembros
+	case strings.Contains(l, "private video") || strings.Contains(l, "is private"):
+		return "restrito", msgPrivado
+	case strings.Contains(l, "twitch") && strings.Contains(l, "403"):
+		// Na Twitch, VOD que só abre para inscritos responde "acesso negado" (403).
+		return "restrito", "Esse VOD não abriu sem login. Ele provavelmente é só para inscritos, e o ZTube não entra em contas."
+	case strings.Contains(l, "requires authentication") || strings.Contains(l, "login required") || strings.Contains(l, "--cookies") || strings.Contains(l, "account cookies"):
+		return "restrito", "Esse conteúdo só abre com login. O ZTube não entra em contas, então não consegue baixar."
+	case strings.Contains(l, "http error 403") || strings.Contains(l, "nsig") || strings.Contains(l, "signature") || strings.Contains(l, "requested format is not available") ||
+		strings.Contains(l, "unable to extract") || strings.Contains(l, "unable to download json metadata") || strings.Contains(l, "please report this issue") || strings.Contains(l, "update to the latest version") || strings.Contains(l, "http error 404"):
+		return "update", msgUpdate
+	}
+	return "", ""
+}
+
 func friendlyProbeErr(e string) string {
+	if _, m := loginKind(e); m != "" {
+		return m
+	}
 	switch {
 	case e == "tools":
 		return "tools"
+	case strings.Contains(e, "not currently live") || strings.Contains(e, "is offline") || strings.Contains(e, "is not live"):
+		return "Esse canal não está ao vivo agora. Para baixar uma live que já acabou, cole o link do VOD."
 	case e == "timeout":
-		return "O YouTube demorou demais para responder. Tente de novo."
-	case strings.Contains(e, "Private video"):
-		return "Esse vídeo é privado."
-	case strings.Contains(e, "members"):
-		return "Esse vídeo é exclusivo para membros do canal."
+		return "O site demorou demais para responder. Tente de novo."
 	case strings.Contains(e, "unavailable") || strings.Contains(e, "not available"):
 		return "Esse vídeo não está disponível."
 	case strings.Contains(e, "Unsupported URL") || strings.Contains(e, "is not a valid URL"):
 		return "Esse link não foi reconhecido."
-	case strings.Contains(e, "Sign in to confirm"):
-		return "O YouTube pediu confirmação de login. Atualize o yt-dlp em Requisitos e tente de novo."
 	}
 	return "Não consegui ler esse link. Confira se ele está completo."
 }
 
 func probe(token int, url string) Info {
-	kind, norm := classify(url)
-	info := Info{Token: token, URL: norm, Kind: kind}
+	kind, norm, plat, sub := classify(url)
+	info := Info{Token: token, URL: norm, Kind: kind, Plat: plat, Sub: sub}
 	var m map[string]any
 	var err error
 	switch kind {
@@ -188,6 +256,7 @@ func probe(token int, url string) Info {
 		m, err = ytdlpJSON(90*time.Second, "--no-playlist", "--skip-download", norm)
 	}
 	if err != nil {
+		info.ErrKind, _ = loginKind(err.Error())
 		info.Err = friendlyProbeErr(err.Error())
 		return info
 	}
@@ -197,6 +266,10 @@ func probe(token int, url string) Info {
 		info.Uploader = str(m, "channel")
 	}
 	info.Duration = num(m, "duration")
+	info.ChannelURL = str(m, "channel_url")
+	if info.ChannelURL == "" {
+		info.ChannelURL = str(m, "uploader_url")
+	}
 	if kind == "canal" || kind == "playlist" {
 		entries, _ := m["entries"].([]any)
 		info.Count = int(num(m, "playlist_count"))
@@ -222,12 +295,23 @@ func probe(token int, url string) Info {
 		return info
 	}
 	info.Thumb = bestThumb(m, false)
-	if ls := str(m, "live_status"); ls == "is_live" || m["is_live"] == true {
-		info.IsLive = true
+	switch ls := str(m, "live_status"); {
+	case ls == "is_live" || m["is_live"] == true || ls == "post_live":
+		info.IsLive = ls != "post_live"
+		info.PostLive = ls == "post_live"
 		info.Kind = "live"
 		info.LiveSince = int64(num(m, "release_timestamp"))
 		if info.LiveSince == 0 {
 			info.LiveSince = int64(num(m, "timestamp"))
+		}
+	case ls == "is_upcoming":
+		info.Err = "Essa live ainda não começou. Cole o link de novo quando ela estiver no ar."
+		return info
+	default:
+		// Live encerrada (ou link /live/ de algo que não está no ar): é um vídeo comum.
+		info.WasLive = ls == "was_live"
+		if info.Kind == "live" {
+			info.Kind = "video"
 		}
 	}
 	if chs, ok := m["chapters"].([]any); ok {

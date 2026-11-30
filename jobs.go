@@ -19,6 +19,7 @@ import (
 type JobReq struct {
 	URL      string  `json:"url"`
 	Kind     string  `json:"kind"`
+	Plat     string  `json:"plat"` // youtube, twitch, kick
 	Title    string  `json:"title"`
 	Uploader string  `json:"uploader"`
 	Thumb    string  `json:"thumb"`
@@ -33,6 +34,8 @@ type JobReq struct {
 	SliceSrc string  `json:"sliceSrc"` // segs ou silence
 	Segments []Seg   `json:"segments"`
 	Silence  int     `json:"silence"` // 1 a 5
+	TrimFrom float64 `json:"trimFrom"` // Recortar um trecho (segundos)
+	TrimTo   float64 `json:"trimTo"`
 }
 
 type Job struct {
@@ -47,6 +50,7 @@ type Job struct {
 	Size  string  `json:"size"`
 	Item  string  `json:"item"`
 	Err   string  `json:"err"`
+	ErrKind string `json:"errKind"` // bot, idade, restrito, update
 	Path  string  `json:"path"`
 	Parts int     `json:"parts"`
 
@@ -63,12 +67,12 @@ var (
 )
 
 var videoSorts = []string{
-	"vcodec:h264,res,acodec:aac",     // compatível com editores
-	"res,fps,acodec:aac",             // máxima qualidade
+	"res,fps,vcodec:h264,acodec:aac",  // qualidade máxima: maior resolução; na mesma resolução, prefere H.264
+	"res:1080,vcodec:h264,acodec:aac", // 1080p, compatível com editores
 	"res:720,vcodec:h264,acodec:aac", // 720p
 	"res:480,vcodec:h264,acodec:aac", // 480p
 }
-var audioFmts = []string{"wav", "mp3", "m4a", "flac", "opus"}
+var audioFmts = []string{"mp3", "wav", "m4a", "flac", "opus"}
 
 func notify() {
 	select {
@@ -149,7 +153,7 @@ func resumeJob(id string) {
 	jobsMu.Lock()
 	j := findJob(id)
 	if j != nil && (j.State == "paused" || j.State == "error" || j.State == "canceled") {
-		j.State, j.Err, j.Pct, j.Indet, j.stop = "queued", "", 0, true, ""
+		j.State, j.Err, j.ErrKind, j.Pct, j.Indet, j.stop = "queued", "", "", 0, true, ""
 	}
 	jobsMu.Unlock()
 	if j != nil {
@@ -250,9 +254,13 @@ func buildArgs(r JobReq, listFile string) []string {
 	out := "%(title)s.%(ext)s"
 	switch r.Kind {
 	case "live":
-		a = append(a, "--live-from-start", "--no-playlist")
-		if r.LiveFrom != "" {
-			a = append(a, "--download-sections", "*"+r.LiveFrom+"-inf")
+		a = append(a, "--no-playlist")
+		// Só o YouTube permite voltar ao início de uma live em andamento.
+		if r.Plat == "" || r.Plat == "youtube" {
+			a = append(a, "--live-from-start")
+			if r.LiveFrom != "" {
+				a = append(a, "--download-sections", "*"+r.LiveFrom+"-inf")
+			}
 		}
 	case "canal", "playlist":
 		a = append(a, "--yes-playlist")
@@ -267,8 +275,17 @@ func buildArgs(r JobReq, listFile string) []string {
 	default:
 		a = append(a, "--no-playlist")
 	}
+	// Recortar um trecho: baixa só o pedaço escolhido, com corte preciso.
+	whole := r.Duration > 0 && r.TrimFrom <= 0.5 && r.TrimTo >= r.Duration-0.5
+	if !whole && r.TrimTo > r.TrimFrom && r.Kind != "live" && r.Kind != "canal" && r.Kind != "playlist" {
+		a = append(a, "--download-sections", fmt.Sprintf("*%.3f-%.3f", r.TrimFrom, r.TrimTo), "--force-keyframes-at-cuts")
+		out = "%(title)s (trecho " + safeName(clockDash(r.TrimFrom)) + " a " + safeName(clockDash(r.TrimTo)) + ").%(ext)s"
+	}
 	return append(a, "-P", r.Folder, "-o", out, "--", r.URL)
 }
+
+// 1:20 vira 1-20, para caber em nome de arquivo.
+func clockDash(s float64) string { return strings.ReplaceAll(clock(s), ":", "-") }
 
 func clampIdx(i, n int) int {
 	if i < 0 || i >= n {
@@ -358,35 +375,37 @@ func (j *Job) handleLine(l string) {
 	emitJob(j, true)
 }
 
-func friendlyErr(e string) string {
+func friendlyErr(e string) (string, string) {
+	if e == "" {
+		return "O download parou com erro. Veja o que aconteceu nos detalhes.", ""
+	}
+	if k, m := loginKind(e); m != "" {
+		return m, k
+	}
 	switch {
-	case e == "":
-		return "O download parou com erro. Veja o que aconteceu nos detalhes."
-	case strings.Contains(e, "Private video"):
-		return "Esse vídeo é privado."
-	case strings.Contains(e, "members") || strings.Contains(e, "Join this channel"):
-		return "Esse vídeo é exclusivo para membros do canal."
 	case strings.Contains(e, "Video unavailable") || strings.Contains(e, "not available"):
-		return "Esse vídeo não está disponível."
-	case strings.Contains(e, "Sign in to confirm"):
-		return "O YouTube pediu confirmação de login. Atualize o yt-dlp em Requisitos e tente de novo."
+		return "Esse vídeo não está disponível.", ""
 	case strings.Contains(e, "ffmpeg") || strings.Contains(e, "ffprobe"):
-		return "O FFmpeg não foi encontrado. Instale em Requisitos."
-	case strings.Contains(e, "HTTP Error 403") || strings.Contains(e, "nsig") || strings.Contains(e, "Requested format"):
-		return "O YouTube mudou alguma coisa. Atualize o yt-dlp em Requisitos e tente de novo."
+		return "O FFmpeg não foi encontrado. Instale em Requisitos.", ""
 	case strings.Contains(e, "No space left"):
-		return "Não há espaço livre suficiente no disco."
+		return "Não há espaço livre suficiente no disco.", ""
+	case strings.Contains(e, "not currently live") || strings.Contains(e, "is offline"):
+		return "Esse canal não está ao vivo agora. Para baixar uma live que já acabou, cole o link do VOD.", ""
 	}
 	if len([]rune(e)) > 160 {
 		e = string([]rune(e)[:160]) + "…"
 	}
-	return e
+	return e, ""
 }
 
 func runJob(j *Job) {
 	r := j.Req
 	fail := func(msg string) {
 		j.set(func() { j.State, j.Err, j.Indet = "error", msg, false })
+		emitJob(j, true)
+	}
+	failKind := func(msg, kind string) {
+		j.set(func() { j.State, j.Err, j.ErrKind, j.Indet = "error", msg, kind, false })
 		emitJob(j, true)
 	}
 	yp := ytdlpPath()
@@ -448,7 +467,7 @@ func runJob(j *Job) {
 	if werr != nil && len(files) == 0 {
 		var e string
 		j.set(func() { e = j.Err })
-		fail(friendlyErr(e))
+		failKind(friendlyErr(e))
 		return
 	}
 
@@ -491,15 +510,16 @@ func runJob(j *Job) {
 }
 
 func describe(r JobReq, parts, files int) string {
-	format := "Vídeo MP4"
+	format, lower := "Vídeo MP4", "vídeo MP4"
 	if r.Mode == "a" {
-		format = "Áudio " + strings.ToUpper(audioFmts[clampIdx(r.Audio, len(audioFmts))])
+		f := strings.ToUpper(audioFmts[clampIdx(r.Audio, len(audioFmts))])
+		format, lower = "Áudio "+f, "áudio "+f
 	}
 	switch {
 	case parts > 0:
-		return fmt.Sprintf("%d partes, %s", parts, strings.ToLower(format[:1])+format[1:])
+		return fmt.Sprintf("%d partes, %s", parts, lower)
 	case files > 1:
-		return fmt.Sprintf("%d arquivos, %s", files, strings.ToLower(format[:1])+format[1:])
+		return fmt.Sprintf("%d arquivos, %s", files, lower)
 	}
 	return format
 }

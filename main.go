@@ -15,7 +15,15 @@ import (
 	webview2 "github.com/jchv/go-webview2"
 )
 
-const appVersion = "1.0.0"
+const appVersion = "1.1.0"
+
+var mediaExt = map[string]bool{
+	".mp4": true, ".mkv": true, ".webm": true, ".mov": true, ".m4v": true, ".avi": true,
+	".mp3": true, ".wav": true, ".m4a": true, ".flac": true, ".opus": true, ".ogg": true, ".aac": true,
+}
+
+// Aberto logo depois de uma atualização (o app reabre com --atualizado).
+var justUpdated = len(os.Args) > 1 && os.Args[1] == "--atualizado"
 
 //go:embed ui/index.html
 var indexHTML string
@@ -50,6 +58,7 @@ func main() {
 	initPaths()
 	loadSettings()
 	loadHistory()
+	cleanOldExe()
 
 	scale := systemScale()
 	cw, ch := int(1200*scale+0.5), int(700*scale+0.5)
@@ -100,6 +109,7 @@ func bind() {
 			"history":  getHistory(),
 			"jobs":     listJobs(),
 			"version":  appVersion,
+			"updated":  justUpdated,
 			"toolsDir": toolsDir,
 			"hasYt":    ytdlpPath() != "",
 			"hasFF":    ffmpegPath() != "",
@@ -126,12 +136,19 @@ func bind() {
 		return res
 	})
 	w.Bind("zt_open", func(p string) {
-		if p != "" {
-			if _, err := os.Stat(p); err == nil {
-				shellOpen(p)
-				return
-			}
+		if p == "" {
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
 			emit("toast", "Esse arquivo não está mais nesse lugar.")
+			return
+		}
+		// Por segurança, o ZTube só abre arquivos de vídeo e áudio.
+		// Qualquer outro tipo é só mostrado na pasta, nunca executado.
+		if mediaExt[strings.ToLower(filepath.Ext(p))] {
+			shellOpen(p)
+		} else {
+			revealInExplorer(p)
 		}
 	})
 	w.Bind("zt_reveal", func(p string) {
@@ -158,8 +175,8 @@ func bind() {
 		}
 	})
 	w.Bind("zt_classify", func(u string) map[string]string {
-		k, n := classify(u)
-		return map[string]string{"kind": k, "url": n}
+		k, n, p, s := classify(u)
+		return map[string]string{"kind": k, "url": n, "plat": p, "sub": s}
 	})
 	w.Bind("zt_probe", func(token int, u string) {
 		go func() { emit("probe", probe(token, u)) }()
@@ -185,5 +202,21 @@ func bind() {
 	w.Bind("zt_clearHistory", func() { go clearHistory() })
 	w.Bind("zt_checkTools", func() { go refreshTools(true) })
 	w.Bind("zt_install", func(id string) { go installTool(id) })
+	w.Bind("zt_releases", func() {
+		go func() {
+			if len(appRels) == 0 {
+				fetchAppReleases()
+			}
+			var out []RelNote
+			toolsMu.Lock()
+			for _, r := range appRels {
+				if !r.Draft && !r.Pre {
+					out = append(out, RelNote{Tag: r.Tag, Date: r.Published, Body: r.Body})
+				}
+			}
+			toolsMu.Unlock()
+			emit("releases", out)
+		}()
+	})
 	w.Bind("zt_openTools", func() { shellOpen(toolsDir) })
 }
